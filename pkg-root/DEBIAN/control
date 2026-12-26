@@ -1,0 +1,6 @@
+Package: mypal
+Version: 0.1.0
+Architecture: all
+Maintainer: local-user <local@example.invalid>
+Depends: python
+Description: Uncanny local terminal companion with word-bank text and unease state

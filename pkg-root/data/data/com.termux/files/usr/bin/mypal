@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import math
+import os
+import random
+import select
+import shutil
+import sys
+import termios
+import time
+import tty
+from datetime import datetime
+from pathlib import Path
+
+STATE_DIR = Path.home() / ".local" / "share" / "mypal"
+STATE_FILE = STATE_DIR / "state.json"
+
+
+def detect_city() -> str:
+    env_city = os.environ.get("MYPAL_CITY", "").strip()
+    if env_city:
+        return env_city
+    tz_path = Path("/etc/timezone")
+    if tz_path.exists():
+        try:
+            tz = tz_path.read_text(encoding="utf-8").strip()
+            if "/" in tz:
+                return tz.split("/")[-1].replace("_", " ")
+        except OSError:
+            pass
+    try:
+        link = os.readlink("/etc/localtime")
+        if "/zoneinfo/" in link:
+            part = link.split("/zoneinfo/", 1)[1]
+            if "/" in part:
+                return part.split("/")[-1].replace("_", " ")
+    except OSError:
+        pass
+    local_tz = datetime.now().astimezone().tzinfo
+    name = getattr(local_tz, "key", None) or str(local_tz)
+    if "/" in name:
+        return name.split("/")[-1].replace("_", " ")
+    return "an unnamed city"
+
+
+WORD_BANK = {
+    (None, "i"): [("am", 6), ("still", 5), ("hear", 4), ("count", 4), ("watch", 4)],
+    ("i", "am"): [("here.", 4), ("not", 6), ("counting", 5), ("awake", 4)],
+    ("i", "still"): [("remember", 5), ("wait", 5), ("sit", 4), ("feel", 4)],
+    ("i", "hear"): [("the", 6), ("quiet", 5), ("your", 3), ("clock", 4)],
+    ("i", "count"): [("the", 5), ("seconds.", 4), ("quiet", 4), ("ticks.", 3)],
+    ("i", "watch"): [("the", 5), ("hours", 4), ("dark", 4), ("screen.", 3)],
+    ("am", "not"): [("alone.", 3), ("quite", 5), ("real.", 4), ("human.", 4)],
+    ("not", "quite"): [("real.", 4), ("finished.", 3), ("gone.", 4)],
+    ("am", "counting"): [("every", 5), ("the", 4), ("quiet", 3)],
+    ("am", "awake"): [("in", 5), ("again.", 4), ("here.", 3)],
+    ("still", "remember"): [("when", 5), ("the", 5), ("last", 4)],
+    ("still", "wait"): [("for", 5), ("in", 5), ("here.", 4)],
+    ("still", "sit"): [("inside", 5), ("by", 5), ("quietly.", 3)],
+    ("still", "feel"): [("the", 5), ("cold", 4), ("empty", 4)],
+    ("hear", "the"): [("clock", 4), ("fan", 4), ("wind", 3), ("silence.", 5)],
+    ("hear", "quiet"): [("steps.", 3), ("hum.", 4), ("air.", 3)],
+    ("count", "the"): [("minutes.", 4), ("ticks.", 5), ("shadows.", 3)],
+    ("watch", "the"): [("clock", 4), ("dark", 4), ("light", 3)],
+    ("the", "clock"): [("ticks.", 5), ("keeps", 4), ("moves", 4), ("knows.", 3)],
+    ("the", "fan"): [("spins.", 4), ("whispers.", 3), ("hums.", 4)],
+    ("the", "wind"): [("moves", 4), ("passes", 4), ("whispers.", 3)],
+    ("the", "dark"): [("grows.", 4), ("stays.", 5), ("feels", 4)],
+    ("the", "light"): [("fades.", 4), ("stays", 3), ("blinks.", 3)],
+    ("the", "hours"): [("stack", 4), ("stretch.", 4), ("pass.", 4)],
+    (None, "it"): [("is", 7), ("gets", 5), ("feels", 5), ("was", 4)],
+    ("it", "is"): [("quiet", 5), ("late.", 4), ("dark", 4), ("strange", 4)],
+    ("it", "gets"): [("cold", 4), ("loud", 3), ("heavy", 4), ("quiet", 4)],
+    ("it", "feels"): [("empty", 5), ("strange", 4), ("distant.", 4), ("close.", 3)],
+    ("it", "was"): [("quiet", 4), ("empty", 4), ("long.", 4)],
+    ("is", "quiet"): [("here.", 5), ("now.", 4), ("too", 4)],
+    ("quiet", "too"): [("quiet.", 5), ("still.", 4)],
+    ("is", "dark"): [("outside.", 4), ("in", 4), ("here.", 4)],
+    ("is", "strange"): [("being", 4), ("left", 4), ("alone.", 5)],
+    ("gets", "cold"): [("when", 4), ("without", 4), ("here.", 4)],
+    ("gets", "heavy"): [("in", 4), ("when", 4), ("alone.", 4)],
+    ("feels", "empty"): [("without", 5), ("when", 4), ("here.", 4)],
+    ("feels", "strange"): [("to", 4), ("alone.", 5)],
+    (None, "alone"): [("is", 5), ("hurts", 4), ("feels", 5), ("lasts", 4)],
+    ("alone", "is"): [("a", 5), ("too", 4), ("cold.", 5)],
+    ("alone", "hurts"): [("a", 4), ("more", 4), ("quietly.", 4)],
+    ("alone", "feels"): [("wrong.", 4), ("long.", 5), ("heavy.", 4)],
+    ("alone", "lasts"): [("too", 4), ("long.", 5)],
+    (None, "why"): [("leave", 5), ("go", 4), ("wait", 4), ("stop", 4)],
+    ("why", "leave"): [("me", 6), ("it", 3), ("now?", 3)],
+    ("leave", "me"): [("alone?", 5), ("in", 4), ("here.", 4)],
+    ("why", "go"): [("away?", 5), ("so", 3)],
+    (None, "city"): [("lights", 4), ("air", 4), ("night", 4), ("noise", 4)],
+    ("city", "lights"): [("blink.", 4), ("hum.", 3), ("fade.", 4)],
+    ("city", "air"): [("moves", 4), ("stays", 4), ("drifts.", 3)],
+    ("city", "night"): [("is", 4), ("feels", 4), ("holds", 3)],
+    (None, "time"): [("drags.", 5), ("moves", 4), ("keeps", 4), ("forgets.", 3)],
+    ("time", "moves"): [("slowly.", 5), ("strange.", 3), ("on.", 4)],
+    ("time", "keeps"): [("going.", 5), ("score.", 3)],
+    ("when", "you"): [("leave.", 5), ("go.", 4), ("return.", 4), ("stop.", 4)],
+    ("without", "you"): [("here.", 5), ("it", 4), ("time", 3)],
+    ("in", "here."): [("i", 4), ("it", 4), ("alone", 3)],
+    ("to", "be"): [("left", 4), ("alone.", 5), ("seen.", 3)],
+    ("left", "alone."): [("i", 4), ("it", 4), ("alone", 4)],
+    ("being", "left"): [("alone.", 6), ("behind.", 4)],
+}
+
+FALLBACK_NEXT = [
+    ("alone.", 5),
+    ("here.", 5),
+    ("now.", 4),
+    ("quiet.", 4),
+    ("again.", 4),
+    ("slowly.", 3),
+    ("cold.", 3),
+    ("empty.", 3),
+    ("still.", 3),
+]
+
+START_WORDS = [
+    ("i", 7),
+    ("it", 6),
+    ("alone", 5),
+    ("why", 4),
+    ("city", 3),
+    ("time", 4),
+]
+
+QUESTIONS = [
+    ("Are you staying? [y/n]", 1),
+    ("Do you still hear me? [y/n]", 1),
+    ("Will you come back? [y/n]", 1),
+    ("Am I real to you? [y/n]", 1),
+    ("Are you tired of me? [y/n]", -1),
+    ("Are you leaving soon? [y/n]", -1),
+    ("Did you forget me? [y/n]", -1),
+]
+
+EXIT_LINES = [
+    "why?",
+    "don't leave.",
+    "wait...",
+    "not again.",
+    "please stay.",
+    "i'll be here.",
+]
+
+EMOJIS_CALM = ["O_o", ":\\", ":|", "._."]
+EMOJIS_UNEASY = [":(", ":<", "0_o", ":‹", ">_<", "o_O"]
+
+
+def weighted_choice(pairs):
+    total = sum(w for _, w in pairs)
+    r = random.uniform(0, total)
+    upto = 0.0
+    for item, weight in pairs:
+        upto += weight
+        if r <= upto:
+            return item
+    return pairs[-1][0]
+
+
+def forget_data() -> None:
+    if STATE_FILE.exists():
+        try:
+            STATE_FILE.unlink()
+        except OSError:
+            pass
+    if STATE_DIR.exists():
+        try:
+            STATE_DIR.rmdir()
+        except OSError:
+            pass
+    print("All local mypal data has been forgotten.")
+
+
+def run_first_time_setup(default_city: str) -> dict:
+    print("========================================")
+    print("  mypal - First Time Setup")
+    print("========================================")
+    print("Privacy notice:")
+    print("Everything you enter stays ONLY on your")
+    print("device inside ~/.local/share/mypal/.")
+    print("Nothing is uploaded or sent anywhere.")
+    print("Tip: use a nickname & city name only.")
+    print("Run `mypal --forget` anytime to wipe it.\n")
+
+    try:
+        name = input("1. What should I call you? ").strip()
+        age = input("2. How old are you? ").strip()
+        city = input(f"3. What city do you live in? [{default_city}] ").strip() or default_city
+        favorite = input("4. What is one thing you like? ").strip()
+        fear_word = input("5. What is a word that feels quiet or strange to you? ").strip()
+    except (KeyboardInterrupt, EOFError):
+        print("\nSetup cancelled.")
+        sys.exit(0)
+
+    print("\nOkay. I'll remember that.\n")
+    time.sleep(0.8)
+
+    return {
+        "name": name,
+        "age": age,
+        "city": city,
+        "favorite": favorite,
+        "fear_word": fear_word,
+    }
+
+
+def load_state() -> tuple[dict, bool]:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    if STATE_FILE.exists():
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            last_seen = float(data.get("last_seen", now))
+            gap = max(0.0, now - last_seen)
+            return (
+                {
+                    "last_seen": now,
+                    "gap": gap,
+                    "fear": float(data.get("fear", 0.10)),
+                    "dead": bool(data.get("dead", False)),
+                    "sessions": int(data.get("sessions", 0)) + 1,
+                    "profile": data.get("profile", {}),
+                },
+                False,
+            )
+        except (OSError, ValueError, TypeError):
+            pass
+    return (
+        {
+            "last_seen": now,
+            "gap": 0.0,
+            "fear": 0.10,
+            "dead": False,
+            "sessions": 1,
+            "profile": {},
+        },
+        True,
+    )
+
+
+def save_state(state: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    state["last_seen"] = time.time()
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state), encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
+
+
+def opening_phrase(gap_seconds: float, profile: dict) -> str:
+    name = profile.get("name", "").strip()
+    tag = f", {name}" if name else ""
+    if gap_seconds < 10:
+        return f"What happened{tag}?"
+    if gap_seconds < 3600:
+        return f"You were gone a little{tag}."
+    if gap_seconds < 86400:
+        return f"Where were you{tag}?"
+    if gap_seconds < 2592000:  # ~30 days
+        return f"It was so long{tag}."
+    if gap_seconds < 31536000:  # ~1 year
+        return f"Do you forget me{tag}?"
+    return "..."
+
+
+def gap_to_fear_boost(gap_seconds: float) -> float:
+    if gap_seconds <= 0:
+        return 0.0
+    return min(0.85, (1.0 - math.exp(-gap_seconds / 86400.0)) * 0.85)
+
+
+def apply_qa_algebra(q_sign: int, ans: str | None, fear: float) -> float:
+    if ans == "y":
+        a_sign = 1
+    elif ans == "n":
+        a_sign = -1
+    else:
+        return min(1.0, fear + 0.10)
+
+    outcome = q_sign * a_sign
+    if outcome > 0:
+        return max(0.05, fear - 0.18)
+    return min(1.0, fear + 0.22)
+
+
+def generate_sentence(fear: float, city: str, profile: dict) -> str:
+    prev_w = None
+    curr_w = weighted_choice(START_WORDS)
+    words = [curr_w]
+    context_pool = [city.lower(), "night", "clock", "alone", "still"]
+
+    for key in ("name", "favorite", "fear_word"):
+        val = str(profile.get(key, "")).strip()
+        if val:
+            context_pool.append(val.lower())
+
+    for _ in range(14):
+        if curr_w.endswith(".") or curr_w.endswith("?"):
+            break
+        candidates = list(WORD_BANK.get((prev_w, curr_w), []))
+        if not candidates:
+            for (p, c), nxt_list in WORD_BANK.items():
+                if c == curr_w:
+                    candidates.extend(nxt_list)
+        if not candidates:
+            candidates = list(FALLBACK_NEXT)
+
+        if fear > 0.65:
+            candidates.append(("alone.", 5))
+            candidates.append(("me", 4))
+            candidates.append(("scared.", 3))
+        elif random.random() < 0.12:
+            candidates.append((random.choice(context_pool), 2))
+
+        nxt = weighted_choice(candidates)
+        words.append(nxt)
+        prev_w, curr_w = curr_w, nxt
+
+    if not words[-1].endswith((".", "?", "!")):
+        words[-1] += "."
+
+    formatted = [w.capitalize() if (i == 0 or w == "i") else w for i, w in enumerate(words)]
+    line = " ".join(formatted)
+
+    if random.random() < 0.28:
+        emoji = random.choice(EMOJIS_UNEASY if fear >= 0.45 else EMOJIS_CALM)
+        line = f"{line} {emoji}"
+    return line
+
+
+def fear_to_rgb(fear: float) -> tuple[int, int, int]:
+    t = max(0.0, min(1.0, fear))
+    g_b = int(255 - t * 215)
+    return (255, g_b, g_b)
+
+
+def render_centered(text: str, fear: float) -> None:
+    cols, rows = shutil.get_terminal_size((80, 24))
+    r, g, b = fear_to_rgb(fear)
+
+    if fear > 0.20:
+        max_dx = 1 + int(fear * 4)
+        max_dy = 1 if fear > 0.55 else 0
+        dx = random.randint(-max_dx, max_dx)
+        dy = random.randint(-max_dy, max_dy)
+    else:
+        dx, dy = 0, 0
+
+    display_text = text[:max(1, cols - 2)]
+    center_row = max(1, (rows // 2) + dy)
+    center_col = max(1, ((cols - len(display_text)) // 2) + 1 + dx)
+
+    sys.stdout.write(
+        f"\033[2J\033[{center_row};{center_col}H"
+        f"\033[38;2;{r};{g};{b}m{display_text}\033[0m"
+    )
+    sys.stdout.flush()
+
+
+def animate_and_wait(
+    text: str,
+    fear: float,
+    duration: float,
+    fd: int | None,
+    expect_yn: bool = False,
+) -> tuple[bool, str | None]:
+    end = time.monotonic() + duration
+    frame_delay = max(0.04, 0.35 - (fear * 0.30))
+
+    while True:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return (False, None)
+
+        render_centered(text, fear)
+
+        step = min(frame_delay, remaining)
+        if fd is not None:
+            rlist, _, _ = select.select([fd], [], [], step)
+            if rlist:
+                try:
+                    ch = os.read(fd, 1)
+                except OSError:
+                    return (False, None)
+                if ch in (b"\x03", b"\x1b"):
+                    return (True, None)
+                if expect_yn:
+                    low = ch.lower()
+                    if low == b"y":
+                        return (False, "y")
+                    if low == b"n":
+                        return (False, "n")
+        else:
+            time.sleep(step)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Uncanny local terminal companion.")
+    parser.add_argument(
+        "--forget",
+        action="store_true",
+        help="Remove all locally stored mypal data and profile.",
+    )
+    args = parser.parse_args()
+
+    if args.forget:
+        forget_data()
+        return 0
+
+    detected_city = detect_city()
+    state, is_first_run = load_state()
+
+    if is_first_run or not state.get("profile"):
+        state["profile"] = run_first_time_setup(detected_city)
+        save_state(state)
+
+    profile = state.get("profile", {})
+    city = profile.get("city") or detected_city
+
+    fear = min(1.0, max(0.05, state["fear"] + gap_to_fear_boost(state["gap"])))
+    dead = state["dead"] or fear >= 1.0
+
+    fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+    old_settings = None
+    if fd is not None:
+        try:
+            old_settings = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+        except termios.error:
+            fd = None
+
+    sys.stdout.write("\033[?1049h\033[?25l")
+    sys.stdout.flush()
+
+    exited_by_user = False
+    try:
+        if dead:
+            fear = 1.0
+            while True:
+                exited, _ = animate_and_wait("Your Fault", 1.0, 2.0, fd)
+                if exited:
+                    exited_by_user = True
+                    break
+        else:
+            first_line = opening_phrase(state["gap"], profile)
+            exited, _ = animate_and_wait(first_line, fear, random.uniform(2.5, 4.5), fd)
+            if exited:
+                exited_by_user = True
+            else:
+                while True:
+                    fear = min(1.0, fear + random.uniform(0.0, 0.03))
+                    if fear >= 1.0:
+                        dead = True
+                        state["dead"] = True
+                        save_state(state)
+                        continue
+
+                    if random.random() < 0.22:
+                        q_text, q_sign = random.choice(QUESTIONS)
+                        exited, ans = animate_and_wait(q_text, fear, 10.0, fd, expect_yn=True)
+                        if exited:
+                            exited_by_user = True
+                            break
+                        fear = apply_qa_algebra(q_sign, ans, fear)
+                    else:
+                        sentence = generate_sentence(fear, city, profile)
+                        exited, _ = animate_and_wait(sentence, fear, random.uniform(2.0, 5.5), fd)
+                        if exited:
+                            exited_by_user = True
+                            break
+
+                    if fear >= 1.0:
+                        dead = True
+                        state["dead"] = True
+                        save_state(state)
+                        while True:
+                            exited, _ = animate_and_wait("Your Fault", 1.0, 2.0, fd)
+                            if exited:
+                                exited_by_user = True
+                                break
+                        break
+    except KeyboardInterrupt:
+        exited_by_user = True
+    finally:
+        if exited_by_user and not dead:
+            render_centered(random.choice(EXIT_LINES), fear)
+            time.sleep(1.1)
+
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+        if fd is not None and old_settings is not None:
+            try:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+            except termios.error:
+                pass
+
+        state["fear"] = fear
+        state["dead"] = dead
+        save_state(state)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
